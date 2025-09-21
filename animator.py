@@ -15,7 +15,13 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from fal_client import fal_generate_edit, fal_text_to_image
+from fal_client import (
+    fal_generate_edit,
+    fal_text_to_image,
+    list_presets as fal_list_presets,
+    set_preset as fal_set_preset,
+    current_preset as fal_current_preset,
+)
 
 
 RUN_ROOT = Path("images")
@@ -24,6 +30,9 @@ DEFAULT_HEIGHT = 512
 
 # Global variable to store the session directory when specified via command line
 SESSION_DIR = None
+CURRENT_MODEL: Optional[str] = None
+
+MODEL_STATE_FILE = RUN_ROOT / ".current_model"
 
 
 # ---------------------------------------------------------------------------
@@ -35,6 +44,10 @@ app = FastAPI(title="Simple Image Grid Generator", version="1.0.0")
 @app.on_event("startup")
 async def _ensure_storage_dir() -> None:
     RUN_ROOT.mkdir(exist_ok=True)
+    try:
+        _get_current_model()
+    except Exception as exc:
+        print(f"[anim] Warning: failed to initialize model selection: {exc}")
 
 
 app.mount("/images", StaticFiles(directory=RUN_ROOT), name="images")
@@ -57,30 +70,32 @@ def _random_session_id(length: int = 4) -> str:
     return "".join(random.choice(string.ascii_lowercase) for _ in range(length))
 
 
-def _get_current_session_dir() -> Path:
+def _get_current_session_dir(force_new: bool = False) -> Path:
     """Get the current session directory, creating one if it doesn't exist."""
-    # If a session directory was specified via command line or switched to, use it
-    if 'SESSION_DIR' in globals() and SESSION_DIR:
+    global SESSION_DIR
+
+    # Reuse active session when available unless a new one is explicitly requested
+    if not force_new and SESSION_DIR:
         if SESSION_DIR.exists():
             return SESSION_DIR
-        else:
-            print(f"[anim] Warning: Specified session directory {SESSION_DIR} does not exist, creating new session")
-            globals()['SESSION_DIR'] = None
+        print(f"[anim] Warning: Specified session directory {SESSION_DIR} does not exist, creating new session")
+        SESSION_DIR = None
 
     session_file = RUN_ROOT / ".current_session"
     RUN_ROOT.mkdir(exist_ok=True)
 
-    # Check if we have an active session
-    if session_file.exists():
+    # Check if we have an active session persisted on disk
+    if not force_new and session_file.exists():
         try:
             session_id = session_file.read_text().strip()
             session_dir = RUN_ROOT / session_id
             if session_dir.exists():
+                SESSION_DIR = session_dir
                 return session_dir
         except Exception:
             pass
 
-    # Create a new session
+    # Create a brand-new session
     for _ in range(4096):
         session_id = _random_session_id(6)  # Shorter ID for sessions
         candidate = RUN_ROOT / session_id
@@ -89,6 +104,7 @@ def _get_current_session_dir() -> Path:
             (candidate / ".down").mkdir(parents=True, exist_ok=True)
             (candidate / ".up").mkdir(parents=True, exist_ok=True)
             session_file.write_text(session_id)
+            SESSION_DIR = candidate
             return candidate
     raise RuntimeError("failed to allocate a unique session directory under images/")
 
@@ -147,6 +163,59 @@ def _get_session_images(session_dir: Path) -> Dict[str, Any]:
     return {"images": images, "session_id": session_dir.name}
 
 
+def _get_available_models() -> List[Dict[str, str]]:
+    models = fal_list_presets()
+    if not models:
+        raise RuntimeError("no FAL presets available")
+    return models
+
+
+def _set_current_model(model_id: str) -> str:
+    """Persist and activate the chosen model."""
+    global CURRENT_MODEL
+
+    valid_ids = {model["id"] for model in _get_available_models()}
+    if model_id not in valid_ids:
+        raise ValueError(f"Unknown model '{model_id}'")
+
+    fal_set_preset(model_id)
+
+    CURRENT_MODEL = model_id
+    RUN_ROOT.mkdir(exist_ok=True)
+    MODEL_STATE_FILE.write_text(model_id)
+    return CURRENT_MODEL
+
+
+def _get_current_model() -> str:
+    """Return the active model, loading from disk if needed."""
+    global CURRENT_MODEL
+
+    valid_models = _get_available_models()
+    valid_ids = {model["id"] for model in valid_models}
+
+    if CURRENT_MODEL and CURRENT_MODEL in valid_ids:
+        return CURRENT_MODEL
+
+    RUN_ROOT.mkdir(exist_ok=True)
+    if MODEL_STATE_FILE.exists():
+        try:
+            stored = MODEL_STATE_FILE.read_text().strip()
+            if stored in valid_ids:
+                CURRENT_MODEL = stored
+                fal_set_preset(stored)
+                return CURRENT_MODEL
+        except Exception:
+            pass
+
+    default_model = fal_current_preset()
+    if default_model not in valid_ids:
+        default_model = valid_models[0]["id"]
+    CURRENT_MODEL = default_model
+    fal_set_preset(default_model)
+    MODEL_STATE_FILE.write_text(default_model)
+    return CURRENT_MODEL
+
+
 # ---------------------------------------------------------------------------
 # API endpoints
 # ---------------------------------------------------------------------------
@@ -200,15 +269,20 @@ async def get_available_sessions() -> Dict[str, Any]:
 async def switch_session(session_name: str) -> Dict[str, Any]:
     """Switch to a different session directory."""
 
+    global SESSION_DIR
+
     if session_name == "new":
-        # Create a new session
-        globals()['SESSION_DIR'] = None
-        session_dir = _get_current_session_dir()
+        session_dir = _get_current_session_dir(force_new=True)
     else:
         # Switch to existing session
         candidate = RUN_ROOT / session_name
         if candidate.exists() and candidate.is_dir():
-            globals()['SESSION_DIR'] = candidate
+            SESSION_DIR = candidate
+            # Ensure expected subdirectories exist for consistency
+            (candidate / ".down").mkdir(parents=True, exist_ok=True)
+            (candidate / ".up").mkdir(parents=True, exist_ok=True)
+            RUN_ROOT.mkdir(exist_ok=True)
+            (RUN_ROOT / ".current_session").write_text(session_name)
             session_dir = SESSION_DIR
         else:
             raise HTTPException(status_code=404, detail=f"Session '{session_name}' not found")
@@ -221,6 +295,26 @@ async def get_session_images() -> Dict[str, Any]:
     """Get all images and metadata for the current session."""
     session_dir = _get_current_session_dir()
     return _get_session_images(session_dir)
+
+
+@app.get("/api/models")
+async def get_models() -> Dict[str, Any]:
+    """List available models and indicate the active one."""
+    try:
+        current = _get_current_model()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"models": _get_available_models(), "current": current}
+
+
+@app.post("/api/models/{model_id}")
+async def switch_model(model_id: str) -> Dict[str, Any]:
+    """Switch between available generation models."""
+    try:
+        current = _set_current_model(model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"current": current}
 
 
 @app.post("/api/generate")
@@ -319,7 +413,7 @@ INDEX_HTML = """<!DOCTYPE html>
   <style>
     body { font-family: Arial, sans-serif; margin: 0; background: #f5f5f5; color: #333; }
     h1 { margin: 0; padding: 20px 24px; background: #2c3e50; color: white; text-align: center; position: relative; }
-    .session-selector { position: absolute; top: 20px; left: 24px; }
+    .session-selector { position: absolute; top: 20px; left: 24px; display: flex; gap: 12px; align-items: center; }
     .session-selector select {
       padding: 8px 12px; border-radius: 6px; border: 2px solid #34495e;
       background: white; color: #2c3e50; font-weight: 600; min-width: 150px;
@@ -391,6 +485,9 @@ INDEX_HTML = """<!DOCTYPE html>
       <select id="session-select">
         <option value="">Loading sessions...</option>
       </select>
+      <select id="model-select">
+        <option value="">Loading models...</option>
+      </select>
     </div>
   </h1>
   <main>
@@ -425,15 +522,46 @@ INDEX_HTML = """<!DOCTYPE html>
     };
 
     const gridEl = document.getElementById('image-grid');
+    const sessionSelect = document.getElementById('session-select');
+    const modelSelect = document.getElementById('model-select');
+
+    // Load available models into dropdown
+    async function loadModels() {
+      if (!modelSelect) {
+        return;
+      }
+      try {
+        const response = await fetch('/api/models');
+        if (response.ok) {
+          const data = await response.json();
+          modelSelect.innerHTML = '';
+
+          data.models.forEach(model => {
+            const option = document.createElement('option');
+            option.value = model.id;
+            option.textContent = model.label;
+            modelSelect.appendChild(option);
+          });
+
+          if (data.current) {
+            modelSelect.value = data.current;
+          }
+        }
+      } catch (error) {
+        console.log('Error loading models:', error);
+      }
+    }
 
     // Load available sessions into dropdown
     async function loadSessions() {
+      if (!sessionSelect) {
+        return;
+      }
       try {
         const response = await fetch('/api/sessions');
         if (response.ok) {
           const data = await response.json();
-          const select = document.getElementById('session-select');
-          select.innerHTML = '<option value="new">Create New Session</option>';
+          sessionSelect.innerHTML = '<option value="new">Create New Session</option>';
 
           data.sessions.forEach(session => {
             const option = document.createElement('option');
@@ -442,14 +570,14 @@ INDEX_HTML = """<!DOCTYPE html>
             if (session.has_images) {
               option.style.fontWeight = 'bold';
             }
-            select.appendChild(option);
+            sessionSelect.appendChild(option);
           });
 
           // Get current session and select it
           const currentResponse = await fetch('/api/session');
           if (currentResponse.ok) {
             const currentData = await currentResponse.json();
-            select.value = currentData.session_id;
+            sessionSelect.value = currentData.session_id;
           }
         }
       } catch (error) {
@@ -485,8 +613,17 @@ INDEX_HTML = """<!DOCTYPE html>
           updateGrid();
           console.log('Switched to session:', sessionData.session_id);
 
-          // Show success message
-          alert(`Switched to session: ${sessionData.session_id}`);
+          if (sessionSelect) {
+            const hasImages = sessionData.images.some(image => Boolean(image.image_url));
+            let option = sessionSelect.querySelector(`option[value="${sessionData.session_id}"]`);
+            if (!option) {
+              option = document.createElement('option');
+              option.value = sessionData.session_id;
+              sessionSelect.appendChild(option);
+            }
+            option.textContent = `${sessionData.session_id}${hasImages ? ' (has images)' : ' (empty)'}`;
+            sessionSelect.value = sessionData.session_id;
+          }
         } else {
           const error = await response.json();
           alert(`Error switching session: ${error.detail}`);
@@ -494,6 +631,31 @@ INDEX_HTML = """<!DOCTYPE html>
       } catch (error) {
         console.log('Error changing session:', error);
         alert('Error switching session');
+      }
+    }
+
+    async function changeModel(modelId) {
+      if (!modelId) {
+        return;
+      }
+      try {
+        const response = await fetch(`/api/models/${modelId}`, {
+          method: 'POST'
+        });
+
+        if (response.ok) {
+          const data = await response.json();
+          if (modelSelect && data.current) {
+            modelSelect.value = data.current;
+          }
+          console.log('Switched to model:', data.current);
+        } else {
+          const error = await response.json().catch(() => ({ detail: 'Unable to switch model' }));
+          alert(`Error switching model: ${error.detail}`);
+        }
+      } catch (error) {
+        console.log('Error switching model:', error);
+        alert('Error switching model');
       }
     }
 
@@ -595,12 +757,6 @@ INDEX_HTML = """<!DOCTYPE html>
 
         generateBtn.addEventListener('click', () => {
           generateImage(i);
-        });
-
-        // Add event listener for session dropdown
-        const sessionSelect = document.getElementById('session-select');
-        sessionSelect.addEventListener('change', (e) => {
-          changeSession(e.target.value);
         });
 
         actionsDiv.appendChild(generateBtn);
@@ -714,14 +870,35 @@ INDEX_HTML = """<!DOCTYPE html>
     }
 
     // Initialize
-    loadSessions().then(() => {
-      return loadSessionData();
-    }).then(() => {
-      updateGrid();
-    }).catch(error => {
-      console.log('Initialization error:', error);
-      updateGrid();
-    });
+    if (sessionSelect) {
+      sessionSelect.addEventListener('change', (e) => {
+        const selected = e.target.value;
+        if (!selected) {
+          return;
+        }
+        changeSession(selected);
+      });
+    }
+
+    if (modelSelect) {
+      modelSelect.addEventListener('change', (e) => {
+        const selectedModel = e.target.value;
+        if (!selectedModel) {
+          return;
+        }
+        changeModel(selectedModel);
+      });
+    }
+
+    loadModels()
+      .then(() => loadSessions())
+      .then(() => loadSessionData())
+      .then(() => {
+        updateGrid();
+      }).catch(error => {
+        console.log('Initialization error:', error);
+        updateGrid();
+      });
   </script>
 </body>
 </html>

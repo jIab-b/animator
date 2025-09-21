@@ -1,16 +1,50 @@
 import base64
 import os
 import time
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 
 
+_PRESETS: Dict[str, Dict[str, str]] = {
+    "banana": {"label": "Nano Banana (text + image-to-image)"},
+    "lightning": {"label": "SDXL Lightning (text + image-to-image)"},
+}
+
+_SELECTED_PRESET: Optional[str] = None
+
+
+def list_presets() -> List[Dict[str, str]]:
+    return [{"id": key, "label": meta["label"]} for key, meta in _PRESETS.items()]
+
+
+def set_preset(preset: str) -> str:
+    """Set the active preset explicitly and return it."""
+    global _SELECTED_PRESET
+    preset_key = preset.strip().lower()
+    if preset_key not in _PRESETS:
+        raise ValueError(f"Unknown preset '{preset}'. Available: {list(_PRESETS.keys())}")
+    _SELECTED_PRESET = preset_key
+    print(f"[anim-fal] Active preset set to: {_SELECTED_PRESET}")
+    return _SELECTED_PRESET
+
+
+def current_preset() -> str:
+    return _preset()
+
+
 def _preset() -> str:
-    p = (os.environ.get("FAL_PRESET") or os.environ.get("USE_MODEL") or "banana").strip().lower()
-    result = "banana" if p.startswith("banan") else "lightning"
-    print(f"[anim-fal] Using preset: {result} (from env: {p})")
-    return result
+    global _SELECTED_PRESET
+    if _SELECTED_PRESET:
+        return _SELECTED_PRESET
+
+    env_value = (os.environ.get("FAL_PRESET") or os.environ.get("USE_MODEL") or "banana").strip().lower()
+    env_key = "banana" if env_value.startswith("banan") else "lightning"
+    if env_key not in _PRESETS:
+        env_key = "banana"
+    _SELECTED_PRESET = env_key
+    print(f"[anim-fal] Using preset: {_SELECTED_PRESET} (from env: {env_value})")
+    return _SELECTED_PRESET
 
 
 def _endpoints() -> Tuple[str, str]:
